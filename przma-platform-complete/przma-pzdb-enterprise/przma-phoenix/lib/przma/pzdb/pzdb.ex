@@ -29,7 +29,7 @@
 #   - Failures are collected, not immediately raised
 
 defmodule PRZMA.PzDb do
-  alias PRZMA.PzDb.{VaultWriter, WriteRouter, ReadCache, HealthMonitor}
+  alias PRZMA.PzDb.{WriteRouter, ReadCache, HealthMonitor, SyncQueue, SyncEngine, Uri}
   alias PRZMA.Calendar.Storage.EncryptionContext
   alias PRZMA.Calendar.NIF
   alias PRZMA.Platform.MetadataIndex
@@ -37,6 +37,11 @@ defmodule PRZMA.PzDb do
   require Logger
 
   @base_path Application.compile_env(:przma, [:vault, :base_path], "/var/przma/vaults")
+
+  defp vault_base_path do
+    Application.get_env(:przma, :vault, [])
+    |> Keyword.get(:base_path, @base_path)
+  end
 
   # ── WRITE ───────────────────────────────────────────────────────────────────
 
@@ -55,65 +60,76 @@ defmodule PRZMA.PzDb do
     :key_columns — list of columns to match on for upsert, default ["id"]
   """
   def write(pzdb_uri, record, opts \\ []) when is_binary(pzdb_uri) and is_map(record) do
-    with :ok <- HealthMonitor.check() do
-      start = System.monotonic_time(:microsecond)
+    # Reject CAS and Flight URIs — they use different APIs
+    case Uri.parse(pzdb_uri) do
+      {:ok, %{backend: :cas}}    -> {:error, :invalid_operation_for_cas}
+      {:ok, %{backend: :flight}} -> {:error, :not_implemented}
+      _                          -> :ok
+    end
+    |> case do
+      {:error, _} = err -> err
+      :ok ->
+        with :ok <- HealthMonitor.check() do
+          do_write(pzdb_uri, record, opts)
+        end
+    end
+  end
 
-      did        = extract_did(pzdb_uri)
-      table_path = resolve_table_path(pzdb_uri)
-      key_cols   = opts[:key_columns] || ["id"]
-      encrypt    = Keyword.get(opts, :encrypt, true)
+  defp do_write(pzdb_uri, record, opts) do
+    start = System.monotonic_time(:microsecond)
 
-      record_json =
-        if encrypt and EncryptionContext.encryption_available?(did) do
-          encrypt_record(did, record)
-        else
-          Jason.encode!(record)
+    did                     = extract_did(pzdb_uri)
+    {connect_uri, rel_path} = resolve_backend(pzdb_uri)
+    key_cols                = opts[:key_columns] || ["id"]
+    encrypt                 = Keyword.get(opts, :encrypt, true)
+
+    record_json =
+      if encrypt and function_exported?(EncryptionContext, :encryption_available?, 1) and
+           EncryptionContext.encryption_available?(did) do
+        encrypt_record(did, record)
+      else
+        Jason.encode!(record)
+      end
+
+    # Route → serialise → upsert
+    result = WriteRouter.write(did, fn ->
+      NIF.pzdb_upsert(connect_uri, rel_path, record_json, Jason.encode!(key_cols))
+    end)
+
+    latency_us = System.monotonic_time(:microsecond) - start
+
+    case result do
+      {:ok, result_json} ->
+        write_result = Jason.decode!(result_json)
+
+        ReadCache.invalidate(pzdb_uri)
+
+        # rel_path is the relative table path from resolve_backend/1.
+        sync_since = max(0, (write_result["version"] || 1) - 1)
+        SyncQueue.enqueue(did, rel_path, sync_since)
+        SyncEngine.trigger_sync(did)
+
+        if index_opts = opts[:index_opts] do
+          Task.start(fn -> MetadataIndex.index(did, pzdb_uri, Map.to_list(index_opts)) end)
         end
 
-      # Route → serialise → upsert
-      result = WriteRouter.write(did, fn ->
-        NIF.pzdb_upsert(
-          @base_path,
-          table_path,
-          record_json,
-          Jason.encode!(key_cols)
-        )
-      end)
+        HealthMonitor.record_success(latency_us)
+        :telemetry.execute([:pzdb, :write, :ok],
+          %{latency_us: latency_us, attempts: write_result["attempts"]},
+          %{uri: pzdb_uri})
 
-      latency_us = System.monotonic_time(:microsecond) - start
+        {:ok, write_result}
 
-      case result do
-        {:ok, result_json} ->
-          write_result = Jason.decode!(result_json)
+      {:error, :backpressure} ->
+        {:error, :backpressure}
 
-          # Invalidate read cache
-          ReadCache.invalidate(pzdb_uri)
+      {:error, :circuit_open} ->
+        {:error, :storage_unavailable}
 
-          # Emit to metadata index (async, non-blocking)
-          if index_opts = opts[:index_opts] do
-            Task.start(fn ->
-              MetadataIndex.index(did, pzdb_uri, Map.to_list(index_opts))
-            end)
-          end
-
-          HealthMonitor.record_success(latency_us)
-          :telemetry.execute([:pzdb, :write, :ok],
-            %{latency_us: latency_us, attempts: write_result["attempts"]},
-            %{uri: pzdb_uri})
-
-          {:ok, write_result}
-
-        {:error, :backpressure} ->
-          {:error, :backpressure}
-
-        {:error, :circuit_open} ->
-          {:error, :storage_unavailable}
-
-        {:error, msg} ->
-          HealthMonitor.record_error(msg)
-          :telemetry.execute([:pzdb, :write, :error], %{count: 1}, %{uri: pzdb_uri})
-          {:error, msg}
-      end
+      {:error, msg} ->
+        HealthMonitor.record_error(msg)
+        :telemetry.execute([:pzdb, :write, :error], %{count: 1}, %{uri: pzdb_uri})
+        {:error, msg}
     end
   end
 
@@ -124,19 +140,13 @@ defmodule PRZMA.PzDb do
   def batch_write(pzdb_table_uri, records, opts \\ [])
       when is_binary(pzdb_table_uri) and is_list(records) do
     with :ok <- HealthMonitor.check() do
-      did        = extract_did(pzdb_table_uri)
-      table_path = resolve_table_path(pzdb_table_uri)
-      key_cols   = opts[:key_columns] || ["id"]
-
-      records_json = Jason.encode!(records)
+      did                     = extract_did(pzdb_table_uri)
+      {connect_uri, rel_path} = resolve_backend(pzdb_table_uri)
+      key_cols                = opts[:key_columns] || ["id"]
+      records_json            = Jason.encode!(records)
 
       WriteRouter.write(did, fn ->
-        NIF.pzdb_batch_upsert(
-          @base_path,
-          table_path,
-          records_json,
-          Jason.encode!(key_cols)
-        )
+        NIF.pzdb_batch_upsert(connect_uri, rel_path, records_json, Jason.encode!(key_cols))
       end)
       |> case do
         {:ok, json}   -> {:ok, Jason.decode!(json)}
@@ -153,18 +163,18 @@ defmodule PRZMA.PzDb do
   """
   def delete(pzdb_uri, deleted_by) when is_binary(pzdb_uri) do
     with :ok <- HealthMonitor.check() do
-      did        = extract_did(pzdb_uri)
-      table_path = resolve_table_path(pzdb_uri)
-      record_id  = extract_record_id(pzdb_uri)
+      did                     = extract_did(pzdb_uri)
+      {connect_uri, rel_path} = resolve_backend(pzdb_uri)
+      record_id               = extract_record_id(pzdb_uri)
 
       result = WriteRouter.write(did, fn ->
-        NIF.pzdb_soft_delete(@base_path, table_path, record_id, deleted_by)
+        NIF.pzdb_soft_delete(connect_uri, rel_path, record_id, deleted_by)
       end)
 
       case result do
         {:ok, json}   ->
           ReadCache.invalidate(pzdb_uri)
-          MetadataIndex.deindex(did, pzdb_uri)
+          if function_exported?(MetadataIndex, :deindex, 2), do: MetadataIndex.deindex(did, pzdb_uri)
           {:ok, Jason.decode!(json)}
         {:error, msg} -> {:error, msg}
       end
@@ -212,12 +222,12 @@ defmodule PRZMA.PzDb do
     :min_version — read-after-write version guarantee
   """
   def query(pzdb_table_uri, opts \\ []) when is_binary(pzdb_table_uri) do
-    table_path  = resolve_table_path(pzdb_table_uri)
+    {connect_uri, rel_path} = resolve_backend(pzdb_table_uri)
     filter      = opts[:filter]      || ""
     limit       = opts[:limit]       || 100
     min_version = opts[:min_version] || 0
 
-    case NIF.pzdb_read_many(@base_path, table_path, filter, limit, min_version) do
+    case NIF.pzdb_read_many(connect_uri, rel_path, filter, limit, min_version) do
       {:ok, json}   -> {:ok, Jason.decode!(json)}
       {:error, msg} -> {:error, msg}
     end
@@ -225,8 +235,8 @@ defmodule PRZMA.PzDb do
 
   @doc "Get the current manifest version for a pzdb table URI"
   def version(pzdb_table_uri) when is_binary(pzdb_table_uri) do
-    table_path = resolve_table_path(pzdb_table_uri)
-    case NIF.pzdb_version(@base_path, table_path) do
+    {connect_uri, rel_path} = resolve_backend(pzdb_table_uri)
+    case NIF.pzdb_version(connect_uri, rel_path) do
       {:ok, json}   -> {:ok, Jason.decode!(json)}
       {:error, msg} -> {:error, msg}
     end
@@ -276,8 +286,8 @@ defmodule PRZMA.PzDb do
   Idempotent — safe to call on every service startup or first write.
   """
   def ensure_table(pzdb_table_uri, schema_name) when is_binary(pzdb_table_uri) do
-    table_path = resolve_table_path(pzdb_table_uri)
-    case NIF.pzdb_provision_table(@base_path, table_path, schema_name) do
+    {connect_uri, rel_path} = resolve_backend(pzdb_table_uri)
+    case NIF.pzdb_provision_table(connect_uri, rel_path, schema_name) do
       {:ok, json}   -> {:ok, Jason.decode!(json)}
       {:error, msg} -> {:error, msg}
     end
@@ -331,16 +341,18 @@ defmodule PRZMA.PzDb do
   # ── PRIVATE ─────────────────────────────────────────────────────────────────
 
   defp do_read(pzdb_uri, did, min_version, decrypt) do
-    table_path = resolve_table_path(pzdb_uri)
-    record_id  = extract_record_id(pzdb_uri)
+    {connect_uri, rel_path} = resolve_backend(pzdb_uri)
+    record_id               = extract_record_id(pzdb_uri)
 
-    case NIF.pzdb_read(@base_path, table_path, record_id, min_version) do
+    case NIF.pzdb_read(connect_uri, rel_path, record_id, min_version) do
       {:ok, json} ->
         result = Jason.decode!(json)
         record = result["record"]
 
         # Decrypt if needed
-        record = if decrypt and record and EncryptionContext.encryption_available?(did) do
+        record = if decrypt && record &&
+                      function_exported?(EncryptionContext, :encryption_available?, 1) &&
+                      EncryptionContext.encryption_available?(did) do
           decrypt_record(did, record)
         else
           record
@@ -359,23 +371,32 @@ defmodule PRZMA.PzDb do
     end
   end
 
-  defp resolve_table_path(pzdb_uri) do
-    case PRZMA.PzDb.Uri.parse(pzdb_uri) do
-      {:ok, parsed} -> PRZMA.PzDb.Uri.lance_path(@base_path, parsed)
-      {:error, _}   -> pzdb_uri  # caller passed a raw path
+  # Resolve a pzdb:// URI to its LanceDB {connect_uri, table_path}.
+  # connect_uri: the database root (local path or s3://...)
+  # table_path:  relative table name within the database (did/svc/space/table)
+  defp resolve_backend(pzdb_uri) do
+    base = vault_base_path()
+    case Uri.parse(pzdb_uri) do
+      {:ok, parsed} ->
+        {Uri.connect_uri(parsed, base), Uri.table_path(parsed)}
+      {:error, _} ->
+        # Raw path fallback — treat the whole URI as a relative table name under base_path
+        {base, pzdb_uri}
     end
   end
 
   defp extract_did(pzdb_uri) do
-    case String.split(pzdb_uri, "/", parts: 3) do
-      ["pzdb:", "", rest | _] ->
-        rest |> String.split("/") |> hd()
-      _ -> ""
+    case Uri.parse(pzdb_uri) do
+      {:ok, %{did: did}} -> did
+      _                  -> ""
     end
   end
 
   defp extract_record_id(pzdb_uri) do
-    pzdb_uri |> String.split("/") |> List.last()
+    case Uri.parse(pzdb_uri) do
+      {:ok, %{record_id: rid}} when not is_nil(rid) -> rid
+      _                                              -> pzdb_uri |> String.split("/") |> List.last()
+    end
   end
 
   defp encrypt_record(did, record) do

@@ -1,0 +1,15 @@
+# Dependencies
+/deps
+/_build
+
+# Generated files
+/priv/static/assets
+*.beam
+
+# Credentials — NEVER commit these
+.env
+.env.test
+
+# Vault data — local Lance tables and CAS blobs
+/priv/vault
+/tmp/przma*

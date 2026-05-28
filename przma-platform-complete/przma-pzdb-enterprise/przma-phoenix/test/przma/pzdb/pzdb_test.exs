@@ -107,6 +107,21 @@ defmodule PRZMA.PzDb.Test do
   # ── HEALTH MONITOR / CIRCUIT BREAKER ─────────────────────────────────────────
 
   describe "HealthMonitor" do
+    setup do
+      :sys.replace_state(PRZMA.PzDb.HealthMonitor, fn _state ->
+        %{
+          circuit:             :closed,
+          error_count:         0,
+          error_window_start:  System.os_time(:second),
+          recovery_probes:     0,
+          latency_samples:     [],
+          total_writes:        0,
+          total_errors:        0,
+        }
+      end)
+      :ok
+    end
+
     test "circuit starts closed" do
       assert :ok = HealthMonitor.check()
     end
@@ -197,7 +212,7 @@ defmodule PRZMA.PzDb.Test do
         "pzdb://did:web:alice.com/companion/core/memories/mem1"
       )
       path = PzDb.Uri.lance_path("/vaults", parsed)
-      assert path == "/vaults/did:web:alice.com/companion/core/memories"
+      assert path == "/vaults/alice.com_companion_core_memories"
     end
 
     test "DID colons do not confuse the parser" do

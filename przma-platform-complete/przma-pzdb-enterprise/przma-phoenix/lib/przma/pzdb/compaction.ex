@@ -17,8 +17,23 @@ defmodule PRZMA.PzDb.Compaction do
   require Logger
 
   @fragment_threshold  50      # compact if fragment count exceeds this
-  @min_rows_to_compact  10    # don't compact tiny tables
   @check_interval_ms  300_000  # check every 5 minutes
+
+  defp vault_base_path do
+    Application.get_env(:przma, :vault, []) |> Keyword.get(:base_path, "/var/przma/vaults")
+  end
+
+  defp lance_table_name(did, service, space, table) do
+    did_safe = case String.split(did, ":", parts: 3) do
+      ["did", "web", host] -> host
+      _                    -> String.replace(did, ":", "_")
+    end
+    "#{did_safe}_#{service}_#{space}_#{table}"
+  end
+
+  defp active_dids do
+    Registry.select(PRZMA.PzDb.WriterRegistry, [{{:"$1", :_, :_}, [], [:"$1"]}])
+  end
 
   # Hot tables get checked for fragment threshold every @check_interval_ms
   @hot_tables [
@@ -89,9 +104,7 @@ defmodule PRZMA.PzDb.Compaction do
 
   @impl true
   def handle_info(:check_all, state) do
-    # This fires every 5 minutes — check fragment thresholds for all active DIDs
-    active_dids = PRZMA.PzDb.VaultWriter.active_dids()
-    state = Enum.reduce(active_dids, state, fn did, acc ->
+    state = Enum.reduce(active_dids(), state, fn did, acc ->
       Enum.reduce(@hot_tables, acc, fn {service, space, table}, s ->
         if needs_compaction?(did, service, space, table) do
           run_compaction(did, service, space, table, s)
@@ -115,13 +128,11 @@ defmodule PRZMA.PzDb.Compaction do
   # ── PRIVATE ────────────────────────────────────────────────────────────────
 
   defp needs_compaction?(did, service, space, table) do
-    base_path = Application.get_env(:przma, [:vault, :base_path], "/var/przma/vaults")
-    table_path = "#{base_path}/#{did}/#{service}/#{space}/#{table}"
-
-    case PRZMA.Calendar.NIF.pzdb_version(base_path, table_path) do
+    base  = vault_base_path()
+    tname = lance_table_name(did, service, space, table)
+    case PRZMA.Calendar.NIF.pzdb_version(base, tname) do
       {:ok, version_json} ->
         version = Jason.decode!(version_json)
-        # Use version as a proxy for fragment count — high version = many writes = many fragments
         version > @fragment_threshold
       _ ->
         false
@@ -129,15 +140,14 @@ defmodule PRZMA.PzDb.Compaction do
   end
 
   defp run_compaction(did, service, space, table, state) do
-    base_path  = Application.get_env(:przma, [:vault, :base_path], "/var/przma/vaults")
-    table_path = "#{base_path}/#{did}/#{service}/#{space}/#{table}"
+    base  = vault_base_path()
+    tname = lance_table_name(did, service, space, table)
 
     Logger.info("Running Lance compaction",
       did: did, service: service, space: space, table: table)
 
-    # Compaction goes through VaultWriter — serialised with user writes
     result = PRZMA.PzDb.VaultWriter.write(did, fn ->
-      case PRZMA.Calendar.NIF.pzdb_compact(base_path, table_path) do
+      case PRZMA.Calendar.NIF.pzdb_compact(base, tname) do
         {:ok, stats_json} ->
           stats = Jason.decode!(stats_json)
           Logger.info("Compaction complete",

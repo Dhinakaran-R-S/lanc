@@ -22,11 +22,17 @@ defmodule PRZMA.PzDb.Supervisor do
       # ETS-backed read cache
       PRZMA.PzDb.ReadCache,
 
+      # ETS-backed sync queue (owns the :pzdb_sync_queue ETS table)
+      PRZMA.PzDb.SyncQueue,
+
       # Compaction scheduler
       PRZMA.PzDb.Compaction,
 
       # Health monitor and circuit breaker
       PRZMA.PzDb.HealthMonitor,
+
+      # Offline-first sync orchestrator (must start after HealthMonitor)
+      PRZMA.PzDb.SyncEngine,
 
       # Telemetry handler
       {PRZMA.PzDb.Telemetry, []},
@@ -57,6 +63,7 @@ defmodule PRZMA.PzDb.Telemetry do
     [:pzdb, :cache, :put],
     [:pzdb, :circuit, :open],
     [:pzdb, :health, :high_latency],
+    [:pzdb, :sync, :ok],
   ]
 
   def start_link(opts) do
@@ -100,6 +107,15 @@ defmodule PRZMA.PzDb.Telemetry do
     emit_metric("pzdb.cache.hits", 1, meta)
   end
 
+  def handle_event([:pzdb, :sync, :ok], measurements, meta, _) do
+    Logger.debug("pzdb sync completed",
+      table: meta.table_path,
+      rows:  measurements.rows_synced,
+      ms:    measurements.duration_ms)
+    emit_metric("pzdb.sync.rows",    measurements.rows_synced, meta)
+    emit_metric("pzdb.sync.duration_ms", measurements.duration_ms, meta)
+  end
+
   def handle_event([:pzdb, :circuit, :open], _measurements, meta, _) do
     Logger.error("pzdb circuit breaker OPEN", reason: meta.reason)
     emit_metric("pzdb.circuit.open", 1, meta)
@@ -119,28 +135,3 @@ defmodule PRZMA.PzDb.Telemetry do
   end
 end
 
-# ─────────────────────────────────────────────────────────────────────────────
-
-defmodule PRZMA.PzDb.Uri do
-  @moduledoc "Thin Elixir parser for pzdb:// URIs"
-
-  def parse("pzdb://" <> body) do
-    case String.split(body, "/", parts: 5) do
-      [did, service, space, table, record_id]
-          when did != "" and service != "" and table != "" ->
-        {:ok, %{did: did, service: service, space: space,
-                table: table, record_id: record_id}}
-      _ ->
-        {:error, :invalid_pzdb_uri}
-    end
-  end
-  def parse(other), do: {:error, {:not_pzdb, other}}
-
-  def lance_path(base_path, %{did: did, service: service, space: space, table: table}) do
-    Path.join([base_path, did, service, space, table])
-  end
-
-  def to_string(%{did: did, service: s, space: sp, table: t, record_id: id}) do
-    "pzdb://#{did}/#{s}/#{sp}/#{t}/#{id}"
-  end
-end

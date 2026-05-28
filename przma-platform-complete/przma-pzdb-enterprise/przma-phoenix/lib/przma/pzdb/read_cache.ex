@@ -77,10 +77,13 @@ defmodule PRZMA.PzDb.ReadCache do
   """
   def invalidate_table(did, service, space, table) do
     prefix = "pzdb://#{did}/#{service}/#{space}/#{table}/"
-    # Pattern match on key prefix — ETS doesn't support prefix scan natively
-    # so we use match_delete with a guard
-    :ets.match_delete(@table, {:"$1", :_, :_, :_})
-    # For production: maintain a secondary index or use a different data structure
+    plen   = byte_size(prefix)
+    keys   = :ets.select(@table, [{{:"$1", :_, :_, :_}, [], [:"$1"]}])
+    Enum.each(keys, fn key ->
+      if byte_size(key) >= plen and binary_part(key, 0, plen) == prefix do
+        :ets.delete(@table, key)
+      end
+    end)
     :ok
   end
 

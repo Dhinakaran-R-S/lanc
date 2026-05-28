@@ -1,0 +1,31 @@
+# ── SECRETS ─────────────────────────────────────────────────────────────────
+# Never commit real credentials.
+**/.env.test
+**/.env.local
+**/.env.production
+**/.env.*.local
+
+# ── RUST BUILD ARTIFACTS ────────────────────────────────────────────────────
+przma-vault/przma-nif/target/
+
+# ── ELIXIR BUILD ARTIFACTS ──────────────────────────────────────────────────
+przma-phoenix/_build/
+przma-phoenix/deps/
+przma-phoenix/.elixir_ls/
+
+# ── COMPILED NIF BINARIES ───────────────────────────────────────────────────
+# Platform-specific; rebuilt via build_nif.ps1 / make build-nif.
+przma-phoenix/priv/*.dll
+przma-phoenix/priv/*.so
+przma-phoenix/priv/*.dylib
+
+# ── TEST ARTIFACTS ──────────────────────────────────────────────────────────
+# Temp vault directories created during integration tests.
+/tmp/przma_test_vaults*/
+
+# ── EDITOR / OS ─────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/settings.json

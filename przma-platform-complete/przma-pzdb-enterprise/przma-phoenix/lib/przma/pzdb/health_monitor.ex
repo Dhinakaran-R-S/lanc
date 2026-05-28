@@ -16,12 +16,13 @@ defmodule PRZMA.PzDb.HealthMonitor do
   use GenServer
   require Logger
 
-  @error_threshold     5       # errors in window before opening circuit
-  @error_window_secs  60       # window for counting errors
-  @probe_interval_ms 10_000    # probe interval in :half_open state
-  @recovery_probes     3       # successful probes before closing circuit
-  @latency_p99_warn_ms 500     # warn if p99 write latency exceeds this
-  @latency_p99_crit_ms 2_000   # open circuit if p99 exceeds this
+  @error_threshold      5       # errors in window before opening circuit
+  @error_window_secs   60       # window for counting errors
+  @probe_interval_ms  10_000    # probe interval while :open
+  @recovery_probes      3       # successful probes before closing circuit
+  @latency_p99_warn_ms  500     # warn if p99 write latency exceeds this
+  @latency_p99_crit_ms 2_000    # open circuit if p99 exceeds this
+  @force_close_ms     30_000    # force-close if still open after this long
 
   # ── PUBLIC API ─────────────────────────────────────────────────────────────
 
@@ -47,6 +48,11 @@ defmodule PRZMA.PzDb.HealthMonitor do
   @doc "Current health status — for dashboards and /health endpoint"
   def status do
     GenServer.call(__MODULE__, :status)
+  end
+
+  @doc "Force-close the circuit (dev/admin use only — for recovery without restart)"
+  def reset do
+    GenServer.call(__MODULE__, :reset_circuit)
   end
 
   # ── GENSERVER ──────────────────────────────────────────────────────────────
@@ -75,6 +81,16 @@ defmodule PRZMA.PzDb.HealthMonitor do
   end
   def handle_call(:check, _from, %{circuit: :closed} = state) do
     {:reply, :ok, state}
+  end
+
+  def handle_call(:reset_circuit, _from, state) do
+    Logger.info("Storage circuit manually reset to :closed")
+    {:reply, :ok, %{state |
+      circuit:            :closed,
+      error_count:        0,
+      recovery_probes:    0,
+      error_window_start: System.os_time(:second),
+    }}
   end
 
   def handle_call(:status, _from, state) do
@@ -117,6 +133,8 @@ defmodule PRZMA.PzDb.HealthMonitor do
       probes = state.recovery_probes + 1
       if probes >= @recovery_probes do
         Logger.info("Storage circuit closing — recovery confirmed")
+        # Storage is healthy again — drain the offline write queue
+        PRZMA.PzDb.SyncEngine.set_online(true)
         %{state | circuit: :closed, recovery_probes: 0, error_count: 0}
       else
         %{state | recovery_probes: probes}
@@ -167,19 +185,28 @@ defmodule PRZMA.PzDb.HealthMonitor do
     end
   end
 
+  def handle_info(:force_close, %{circuit: :open} = state) do
+    Logger.warning("Storage circuit force-closed after #{@force_close_ms}ms — auto-recovery")
+    {:noreply, %{state | circuit: :closed, error_count: 0, recovery_probes: 0,
+                          error_window_start: System.os_time(:second)}}
+  end
+  def handle_info(:force_close, state), do: {:noreply, state}
+
   # ── PRIVATE ────────────────────────────────────────────────────────────────
 
   defp trip_circuit(state, reason) do
     Logger.error("Storage circuit OPEN", reason: inspect(reason),
       error_count: state.error_count)
     :telemetry.execute([:pzdb, :circuit, :open], %{count: 1}, %{reason: reason})
+    PRZMA.PzDb.SyncEngine.set_online(false)
     Process.send_after(self(), :probe, @probe_interval_ms)
+    Process.send_after(self(), :force_close, @force_close_ms)
     %{state | circuit: :open, error_count: 0, error_window_start: System.os_time(:second)}
   end
 
   defp probe_storage do
     # Lightweight probe: try to read a known table version
-    base_path = Application.get_env(:przma, [:vault, :base_path], "/var/przma/vaults")
+    base_path = Application.get_env(:przma, :vault, []) |> Keyword.get(:base_path, "/var/przma/vaults")
     case File.stat(base_path) do
       {:ok, %{type: :directory}} -> :ok
       _                          -> {:error, :path_unavailable}

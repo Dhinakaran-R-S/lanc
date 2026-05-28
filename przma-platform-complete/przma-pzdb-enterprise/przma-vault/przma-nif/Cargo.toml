@@ -1,0 +1,23 @@
+[package]
+name    = "przma-nif-enterprise"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name       = "przma_nif_enterprise"
+crate-type = ["cdylib"]
+
+[dependencies]
+rustler      = "0.33"
+lancedb      = "0.9"
+arrow-array  = "52"
+arrow-schema = "52"
+futures      = "0.3"
+tokio        = { version = "1", features = ["full"] }
+serde        = { version = "1", features = ["derive"] }
+serde_json   = "1"
+chrono       = { version = "0.4", features = ["std"] }
+object_store = { version = "0.10", features = ["aws"] }
+bytes        = "1"
+blake3       = "1"
+tracing      = "0.1"
